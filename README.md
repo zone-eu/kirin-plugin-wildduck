@@ -1,6 +1,7 @@
 # kirin-plugin-wildduck
 
-`kirin-plugin-wildduck` ports the existing WildDuck receiver behavior onto the Kirin hook API.
+`kirin-plugin-wildduck` receives and delivers mail to WildDuck through Kirin.
+It requires Node.js 22.19.0 or later and MongoDB Server 4.4 or later.
 
 Implemented behavior includes:
 
@@ -14,10 +15,13 @@ Implemented behavior includes:
 - S/MIME and OpenPGP encryption using each recipient's WildDuck settings
 - Apple push notifications for delivered messages (optional `aps` configuration)
 - GridFS and S3 attachment storage using WildDuck's attachment configuration
-- GELF logging compatible with the reference plugin
+- GELF logging for delivery, forwarding, and rejections
 
 Rejections returned by this plugin are logged per recipient, including the SMTP response,
 rejection code, and available decoded subject and From headers.
+
+`rspamd.forwardSkip` sets the score cutoff for forwarding addresses. The plugin
+also passes this cutoff into WildDuck for eligible mailbox forwarding rules.
 
 Set `aps` to match WildDuck's `imap.aps` configuration to enable Apple push notifications.
 Relative certificate and key paths resolve against Kirin's working directory. Forwarding

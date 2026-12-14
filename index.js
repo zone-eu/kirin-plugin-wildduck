@@ -12,7 +12,6 @@ const DSN = require('./lib/dsn');
 const ObjectId = require('mongodb').ObjectId;
 const punycode = require('punycode.js');
 const SRS = require('srs.js');
-const counters = require('@zone-eu/wildduck/lib/counters');
 const tools = require('@zone-eu/wildduck/lib/tools');
 const Maildropper = require('@zone-eu/wildduck/lib/maildropper');
 const FilterHandler = require('@zone-eu/wildduck/lib/filter-handler');
@@ -35,15 +34,6 @@ const DENYSOFT = 'DENYSOFT';
 
 const defaultSpamRejectMessage =
     'Our system has detected that this message is likely unsolicited mail.\nTo reduce the amount of spam this message has been blocked.';
-
-const runSequentially = async (items, handler, index = 0) => {
-    if (!items || index >= items.length) {
-        return;
-    }
-
-    await handler(items[index], index);
-    return runSequentially(items, handler, index + 1);
-};
 
 const DEFAULT_CONFIG = {
     redis: {
@@ -224,6 +214,7 @@ class KirinPluginWildduck {
         this.plugin.addHook('smtp:mail_from', this.smtpMailFrom.bind(this));
         this.plugin.addHook('smtp:rcpt_to', this.smtpRcptTo.bind(this));
         this.plugin.addHook('smtp:data', this.smtpData.bind(this));
+        this.plugin.addHook('smtp:max_data_exceeded', this.smtpMaxDataExceeded.bind(this));
         this.plugin.addHook('shutdown', this.shutdown.bind(this));
 
         this.open_database();
@@ -241,18 +232,23 @@ class KirinPluginWildduck {
             // OpenSSL can disable RSA PKCS#1 v1.5 encryption.
         }
         SMIMEEncryptor.pkcs1v15Available = available;
-        this.loginfo('S/MIME RSA PKCS#1 v1.5 key transport is %s (OpenSSL %s)', available ? 'available' : 'unavailable', process.versions.openssl);
+        if (available) {
+            this.loginfo('S/MIME RSA PKCS#1 v1.5 key transport is available (OpenSSL %s)', process.versions.openssl);
+        } else {
+            this.lognotice(
+                'S/MIME RSA PKCS#1 v1.5 key transport is unavailable (OpenSSL %s). Use OAEP key transport or enable the OpenSSL legacy provider.',
+                process.versions.openssl
+            );
+        }
     }
 
     async shutdown() {
+        this._stopping = true;
         clearTimeout(this._dbRetryTimer);
-        this.db?.messageHandler?.notifier?.apn?.close();
-        if (this.db?.redis?.quit) {
-            try {
-                await this.db.redis.quit();
-            } catch {
-                // ignore
-            }
+        await this._dbConnect;
+        if (this.db) {
+            this.db.messageHandler.notifier.apn?.close();
+            await this.db.close();
         }
     }
 
@@ -288,7 +284,11 @@ class KirinPluginWildduck {
         const connection = this.getConnection(session);
         try {
             await this.init_wildduck_transaction(connection);
-            await authHookDataPost(connection.transaction.getSourceStream(), this, connection);
+            try {
+                await authHookDataPost(connection.transaction.getSourceStream(), this, connection);
+            } catch (err) {
+                connection.logerror(this, err.message);
+            }
 
             return await new Promise((resolve, reject) => {
                 this.hook_queue((...args) => resolveHookResult(connection, resolve, reject, args), connection);
@@ -297,6 +297,20 @@ class KirinPluginWildduck {
             this.logDeny(connection, err, 'queue');
             throw err;
         }
+    }
+
+    smtpMaxDataExceeded(session) {
+        const connection = this.getConnection(session);
+        if (!connection.transaction) {
+            return;
+        }
+
+        connection.transaction.notes.rejectCode = 'max_data_exceeded';
+        const err = createSmtpError(DENY, {
+            code: 552,
+            message: 'Message exceeds fixed maximum message size'
+        });
+        this.logDeny(connection, err, 'max_data_exceeded');
     }
 
     logDeny(connection, err, hook, recipients) {
@@ -392,17 +406,18 @@ class KirinPluginWildduck {
             this.gelf.emit('gelf.log', message);
         };
 
-        const createConnection = done => {
-            db.connect(false, this.cfg, (err, database) => {
-                if (err) {
-                    return done(err);
-                }
-                this.db = database;
-                this.ttlcounter = counters(database.redis).ttlcounter;
-                this.ttlcounterAsync = promisify(this.ttlcounter);
+        const createConnection = async () => {
+            const database = await db.connect(this.cfg);
+            if (this._stopping) {
+                await database.close();
+                return;
+            }
 
-                this.db.messageHandler.loggelf = message => this.loggelf(message);
-                this.db.userHandler.loggelf = message => this.loggelf(message);
+            try {
+                this.ttlcounter = database.ttlcounter;
+                this.ttlcounterAsync = promisify(this.ttlcounter);
+                database.messageHandler.loggelf = message => this.loggelf(message);
+                database.userHandler.loggelf = message => this.loggelf(message);
 
                 const aps = { ...this.cfg.aps };
                 for (const key of ['certPath', 'keyPath']) {
@@ -410,7 +425,7 @@ class KirinPluginWildduck {
                         aps[key] = path.resolve(aps[key]);
                     }
                 }
-                this.db.messageHandler.notifier.apn = ApnClient.get({
+                database.messageHandler.notifier.apn = ApnClient.get({
                     config: aps,
                     database: database.database,
                     loggelf: message => this.loggelf(message)
@@ -421,7 +436,7 @@ class KirinPluginWildduck {
                 this.filterHandler = new FilterHandler({
                     db: database,
                     sender: this.cfg.sender,
-                    messageHandler: this.db.messageHandler,
+                    messageHandler: database.messageHandler,
                     loggelf: message => this.loggelf(message)
                 });
 
@@ -440,27 +455,31 @@ class KirinPluginWildduck {
                     loggelf: message => this.loggelf(message)
                 });
 
-                done();
-            });
+                this.db = database;
+                this.loginfo('Database connection opened');
+            } catch (err) {
+                database.messageHandler.notifier.apn?.close();
+                await database.close();
+                throw err;
+            }
         };
 
-        let returned = false;
+        let loggedConnectionFailure = false;
         const tryCreateConnection = () => {
-            createConnection(err => {
-                if (err) {
-                    if (!returned) {
-                        this.logcrit('Database connection failed. %s', err.message);
-                        returned = true;
-                    }
-                    this._dbRetryTimer = setTimeout(tryCreateConnection, 2 * 1000);
+            this._dbConnect = createConnection().catch(err => {
+                if (this._stopping) {
                     return;
                 }
-
-                this.loginfo('Database connection opened');
+                if (!loggedConnectionFailure) {
+                    this.logcrit('Database connection failed. %s', err.message);
+                    loggedConnectionFailure = true;
+                }
+                this._dbRetryTimer = setTimeout(tryCreateConnection, 2 * 1000);
             });
+            return this._dbConnect;
         };
 
-        tryCreateConnection();
+        return tryCreateConnection();
     }
 
     normalize_address(address) {
@@ -483,16 +502,14 @@ class KirinPluginWildduck {
         }
 
         const { forwardCounters } = txn.notes.targets;
-        await Promise.all(
-            Array.from(forwardCounters.entries()).map(async ([key, { increment, limit }]) => {
-                try {
-                    const ttlres = await this.ttlcounterAsync('wdf:' + key, increment, limit, false);
-                    connection.loginfo(this, `Forward counter updated for ${key} (${increment}/${limit}): ${JSON.stringify(ttlres)}`);
-                } catch (err) {
-                    connection.logerror(this, err.message);
-                }
-            })
-        );
+        for (const [key, { increment, limit }] of forwardCounters) {
+            try {
+                const ttlres = await this.ttlcounterAsync('wdf:' + key, increment, limit, false);
+                connection.loginfo(this, `Forward counter updated for ${key} (${increment}/${limit}): ${JSON.stringify(ttlres)}`);
+            } catch (err) {
+                connection.logerror(this, err.message);
+            }
+        }
     }
 
     async handle_forwarding_address(connection, address, addressData) {
@@ -1088,33 +1105,36 @@ class KirinPluginWildduck {
         if (txn.notes.settings['const:domaincache:enabled']) {
             const addressDomain = address.split('@')[1];
 
-            this.db.users.collection('domaincache').findOne({ domain: addressDomain }, { projection: { _id: 1 } }, (err, data) => {
-                if (err) {
-                    resolution = {
-                        _stack: err.stack,
-                        _api: 'getDomaincache',
-                        _db_query: 'domain:' + addressDomain,
-                        _failure_msg: 'failed to resolve domain in domain cache',
-                        _failure: 'yes',
-                        _err_code: err.code
-                    };
-                    err.code = err.code || 'GetDomainCache';
-                    return hookDone(err);
-                }
+            this.db.users
+                .collection('domaincache')
+                .findOne({ domain: addressDomain }, { projection: { _id: 1 } })
+                .then(
+                    data => {
+                        if (!data) {
+                            resolution = {
+                                _api: 'getDomaincache',
+                                _db_query: 'domain:' + addressDomain,
+                                _error: 'domain not found in domain cache',
+                                _failure: 'yes'
+                            };
+                            return hookDone(DENY, DSN.addr_bad_dest_mbox());
+                        }
 
-                if (!data) {
-                    resolution = {
-                        _api: 'getDomaincache',
-                        _db_query: 'domain:' + addressDomain,
-                        _error: 'domain not found in domain cache',
-                        _failure: 'yes'
-                    };
-
-                    return hookDone(DENY, DSN.addr_bad_dest_mbox());
-                }
-
-                return resolveAddress();
-            });
+                        return resolveAddress();
+                    },
+                    err => {
+                        resolution = {
+                            _stack: err.stack,
+                            _api: 'getDomaincache',
+                            _db_query: 'domain:' + addressDomain,
+                            _failure_msg: 'failed to resolve domain in domain cache',
+                            _failure: 'yes',
+                            _err_code: err.code
+                        };
+                        err.code = err.code || 'GetDomainCache';
+                        return hookDone(err);
+                    }
+                );
         } else {
             resolveAddress();
         }
@@ -1239,8 +1259,7 @@ class KirinPluginWildduck {
         };
 
         const finalChunks = txn.getMessageChunks();
-        const finalChunkLength = txn.getMessageSize();
-        const finalBuffer = finalChunks.length === 1 ? finalChunks[0] : Buffer.concat(finalChunks, finalChunkLength);
+        const finalChunkLength = finalChunks.reduce((length, chunk) => length + chunk.length, 0);
         const referencedUsers = this.getReferencedUsers(txn);
         const allowAutoreply = new Set();
 
@@ -1261,6 +1280,7 @@ class KirinPluginWildduck {
                     short_message: '[Skip forward] ' + queueId,
                     _mail_action: 'forward',
                     _forward_skipped: 'yes',
+                    _forward_skip_reason: 'forwardSkip',
                     _spam_score: rspamd ? rspamd.score : '',
                     _spam_action: rspamd ? rspamd.action : '',
                     _spam_allowed: this.rspamd.forwardSkip
@@ -1369,7 +1389,7 @@ class KirinPluginWildduck {
                     reject(new Error('Failed to queue message [ERRQ04]'));
                 });
 
-                message.end(finalBuffer);
+                message.end(finalChunks.length === 1 ? finalChunks[0] : Buffer.concat(finalChunks, finalChunkLength));
             });
         };
 
@@ -1379,24 +1399,19 @@ class KirinPluginWildduck {
             }
 
             const curtime = new Date();
-            const autoreplyEntries = Array.from(autoreplies);
-
-            await runSequentially(autoreplyEntries, async target => {
-                const addressData = target[1];
-
+            for (const addressData of autoreplies.values()) {
                 const autoreplyData = addressData.autoreply;
+                if (!autoreplyData?.status) {
+                    continue;
+                }
                 autoreplyData._id = autoreplyData._id || addressData._id;
 
-                if (!autoreplyData || !autoreplyData.status) {
-                    return;
-                }
-
                 if (autoreplyData.start && autoreplyData.start > curtime) {
-                    return;
+                    continue;
                 }
 
                 if (autoreplyData.end && autoreplyData.end < curtime) {
-                    return;
+                    continue;
                 }
 
                 try {
@@ -1415,7 +1430,7 @@ class KirinPluginWildduck {
                     );
 
                     if (!result) {
-                        return;
+                        continue;
                     }
 
                     sendLogEntry({
@@ -1453,15 +1468,14 @@ class KirinPluginWildduck {
                         _err_code: err.code
                     });
                 }
-            });
+            }
         };
 
         const updateRateLimits = async () => {
-            const rateKeys = txn.notes.rateKeys || [];
             await Promise.all(
-                rateKeys.map(rateKey => {
+                (txn.notes.rateKeys || []).map(rateKey => {
                     connection.logdebug(this, 'Rate key. key=' + JSON.stringify(rateKey));
-                    return this.updateRateLimit(this, connection, rateKey.selector || 'rcpt', rateKey.key, rateKey.limit);
+                    return this.updateRateLimit(connection, rateKey.selector || 'rcpt', rateKey.key, rateKey.limit);
                 })
             );
             connection.logdebug(this, 'Rate keys processed');
@@ -1469,15 +1483,9 @@ class KirinPluginWildduck {
 
         const storeMessages = async () => {
             let prepared = false;
-            const userList = Array.from(users).map(entry => entry[1]);
             const zilter = txn.results.get('zilter');
-            let result = false;
 
-            await runSequentially(userList, async rcptData => {
-                if (result) {
-                    return;
-                }
-
+            for (const rcptData of users.values()) {
                 const rspamd = txn.results.get('rspamd');
                 const recipient = rcptData.recipient;
                 const userData = rcptData.userData;
@@ -1503,6 +1511,7 @@ class KirinPluginWildduck {
                         chunks: finalChunks,
                         chunklen: finalChunkLength,
                         disableAutoreply: !allowAutoreply.has(userData._id.toString()),
+                        forwardSkip: this.rspamd.forwardSkip,
                         verificationResults,
                         meta: {
                             transactionId: queueId,
@@ -1692,8 +1701,7 @@ class KirinPluginWildduck {
                                 'DEFERRED rcpt=' + recipient + ' user=' + userData.address + '[' + userData._id + '] error=' + response.error.message
                             );
 
-                            result = [DENYSOFT, response.error.message];
-                            return;
+                            return [DENYSOFT, response.error.message];
                         }
                     } else {
                         sendLogEntry({
@@ -1729,19 +1737,13 @@ class KirinPluginWildduck {
                         case 15:
                             connection.loginfo(this, 'REJECTED rcpt=' + recipient + ' error=' + err.message);
                             txn.notes.rejectCode = 'ERRQ07';
-                            result = [DENY, 'Failed to queue message, too many nested attachments [ERRQ07]'];
-                            return;
+                            return [DENY, 'Failed to queue message, too many nested attachments [ERRQ07]'];
                         default:
                             connection.loginfo(this, 'DEFERRED rcpt=' + recipient + ' error=' + err.message);
                             txn.notes.rejectCode = 'ERRQ05';
-                            result = [DENYSOFT, 'Failed to queue message [ERRQ05]'];
-                            return;
+                            return [DENYSOFT, 'Failed to queue message [ERRQ05]'];
                     }
                 }
-            });
-
-            if (result) {
-                return result;
             }
 
             await updateRateLimits();
@@ -1817,23 +1819,23 @@ class KirinPluginWildduck {
         });
     }
 
-    updateRateLimit(plugin, connection, selector, key, limit) {
-        limit = Number(limit) || plugin.cfg.limits[selector];
+    async updateRateLimit(connection, selector, key, limit) {
+        limit = Number(limit) || this.cfg.limits[selector];
         if (!limit) {
-            return Promise.resolve(true);
+            return true;
         }
 
-        const windowSize = plugin.cfg.limits[selector + 'WindowSize'] || plugin.cfg.limits.windowSize || 1 * 3600;
+        const windowSize = this.cfg.limits[selector + 'WindowSize'] || this.cfg.limits.windowSize || 1 * 3600;
 
         return new Promise((resolve, reject) => {
-            plugin.ttlcounter('rl:' + selector + ':' + key, 1, limit, windowSize, (err, result) => {
+            this.ttlcounter('rl:' + selector + ':' + key, 1, limit, windowSize, (err, result) => {
                 if (err) {
-                    connection.logerror(plugin, 'RATELIMITERR error=' + err.message);
+                    connection.logerror(this, 'RATELIMITERR error=' + err.message);
                     return reject(err);
                 }
 
                 connection.logdebug(
-                    plugin,
+                    this,
                     'Rate limit key=' + key + ' selector=' + selector + ' limit=' + limit + ' value=' + result.value + ' ttl=' + result.ttl
                 );
 
