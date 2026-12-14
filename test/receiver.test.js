@@ -34,6 +34,7 @@ function receiver(mocks = {}, config = {}) {
         addHook() {}
     });
 
+    plugin.rspamd = plugin.cfg.rspamd;
     plugin.loggelf = entry => logs.push(entry);
 
     return { plugin, logs };
@@ -73,8 +74,7 @@ function connection(raw) {
             add_leading_header: (name, value) => headers.set(name.toLowerCase(), [value, ...(headers.get(name.toLowerCase()) || [])]),
             remove_header: name => headers.delete(name.toLowerCase()),
             getSourceStream: () => Readable.from([raw || Buffer.from('From: sender@example.com\r\n\r\nHello\r\n')]),
-            getMessageChunks: () => [raw || Buffer.from('From: sender@example.com\r\n\r\nHello\r\n')],
-            getMessageSize: () => (raw || Buffer.from('From: sender@example.com\r\n\r\nHello\r\n')).length
+            getMessageChunks: () => [raw || Buffer.from('From: sender@example.com\r\n\r\nHello\r\n')]
         }
     };
 }
@@ -177,6 +177,43 @@ test('unknown recipient rejects with SMTP status and logs only that recipient be
     assert.equal(deny[0]._subject, '');
 });
 
+for (const outcome of ['found', 'missing', 'unavailable']) {
+    test(`recipient resolution handles a promise-based domain cache when the domain is ${outcome}`, async () => {
+        const { plugin } = receiver();
+        const user = { _id: 'alice-id', address: 'alice@example.net' };
+        plugin.db = database(user);
+        disableLimits(plugin);
+
+        plugin.db.settingsHandler.getMulti = async () => ({ ...settings, 'const:domaincache:enabled': true });
+        plugin.db.users = {
+            collection(name) {
+                assert.equal(name, 'domaincache');
+                return {
+                    async findOne(query, options) {
+                        assert.deepEqual(query, { domain: 'example.net' });
+                        assert.deepEqual(options, { projection: { _id: 1 } });
+                        if (outcome === 'unavailable') {
+                            throw new Error('Database unavailable');
+                        }
+                        return outcome === 'found' ? { _id: 'domain-id' } : null;
+                    }
+                };
+            }
+        };
+
+        const conn = connection();
+        const delivery = plugin.smtpRcptTo({ address: user.address }, { connection: conn });
+
+        if (outcome === 'found') {
+            await delivery;
+            assert.equal(conn.transaction.notes.targets.users.get(user._id).recipient, user.address);
+        } else {
+            await assert.rejects(delivery, { responseCode: outcome === 'missing' ? 550 : 450 });
+            assert.equal(conn.transaction.notes.targets.users.size, 0);
+        }
+    });
+}
+
 test('DATA rejection logs every recipient with decoded headers and user IDs', async () => {
     const { plugin, logs } = receiver({
         './lib/auth': { hookDataPost: async () => {} }
@@ -205,6 +242,30 @@ test('DATA rejection logs every recipient with decoded headers and user IDs', as
     assert.equal(logs[0]._reject_code, 'DMARC_POLICY_REJECT');
 });
 
+test('oversized DATA logs a 552 denial for each recipient through the Kirin size hook', async () => {
+    const { plugin, logs } = receiver();
+    const hooks = new Map();
+    plugin.plugin.addHook = (name, handler) => hooks.set(name, handler);
+    plugin.open_database = () => {};
+    plugin.initializeSmime = () => {};
+    await plugin.init();
+
+    plugin.db = database();
+    const conn = connection();
+    await plugin.init_wildduck_transaction(conn);
+    conn.transaction.notes.targets.users.set('alice-id', {
+        recipient: 'alice@example.net',
+        userData: { _id: 'alice-id' }
+    });
+    conn.transaction.header = false;
+
+    await hooks.get('smtp:max_data_exceeded')({ connection: conn });
+
+    assert.deepEqual(logs.map(entry => entry._to), ['alice@example.net', 'bob@example.net']);
+    assert.equal(logs[0]._user, 'alice-id');
+    assert.ok(logs.every(entry => entry._reject_code === 'max_data_exceeded' && entry._response.startsWith('552 ')));
+});
+
 test('initialization failures return an SMTP error instead of leaving MAIL pending', async () => {
     const { plugin, logs } = receiver();
     plugin.init_wildduck_transaction = async () => {
@@ -224,29 +285,29 @@ test('initialization failures return an SMTP error instead of leaving MAIL pendi
 
 test('APNs attaches to the delivery notifier with absolute paths and closes at shutdown', async () => {
     let options;
-    let closed = false;
-    let quit = false;
+    let apnClosed = false;
+    let dbClosed = false;
 
     const db = database();
-    db.redis.quit = async () => {
-        quit = true;
+    db.close = async () => {
+        dbClosed = true;
     };
+    db.ttlcounter = () => {};
 
     const { plugin } = receiver(
         {
-            './lib/db': { connect: (redis, config, done) => done(null, db) },
+            './lib/db': { connect: async () => db },
             '@zone-eu/wildduck/lib/apn-client': {
                 get: value => {
                     options = value;
 
                     return {
                         close: () => {
-                            closed = true;
+                            apnClosed = true;
                         }
                     };
                 }
             },
-            '@zone-eu/wildduck/lib/counters': () => ({ ttlcounter() {} }),
             '@zone-eu/wildduck/lib/maildropper': class {},
             '@zone-eu/wildduck/lib/filter-handler': class {},
             '@zone-eu/wildduck/lib/bimi-handler': { create: () => ({}) }
@@ -262,7 +323,7 @@ test('APNs attaches to the delivery notifier with absolute paths and closes at s
         }
     );
 
-    plugin.open_database();
+    await plugin.open_database();
 
     assert.equal(options.database, db.database);
     assert.equal(options.config.certPath, path.resolve('config/apns.pem'));
@@ -271,8 +332,8 @@ test('APNs attaches to the delivery notifier with absolute paths and closes at s
 
     await plugin.shutdown();
 
-    assert.equal(closed, true);
-    assert.equal(quit, true);
+    assert.equal(apnClosed, true);
+    assert.equal(dbClosed, true);
 });
 
 test('S/MIME startup detects available and disabled PKCS#1 v1.5 encryption', () => {
@@ -303,7 +364,6 @@ test('forwarding preserves every message chunk and logs the decoded subject', as
     plugin.db = database();
     await plugin.init_wildduck_transaction(conn);
     conn.transaction.getMessageChunks = () => [Buffer.from('headers\r\n\r\n'), Buffer.from('body')];
-    conn.transaction.getMessageSize = () => 15;
     conn.transaction.notes.targets.forwards.set('target', {
         type: 'mail',
         value: 'target@example.net'
@@ -328,6 +388,43 @@ test('forwarding preserves every message chunk and logs the decoded subject', as
 
     assert.equal(forwarded.toString(), 'headers\r\n\r\nbody');
     assert.equal(logs.find(entry => entry._queued === 'yes')._subject, 'Hello õ');
+});
+
+test('DATA continues after an authentication error and passes the forwarding threshold into WildDuck', async () => {
+    const { plugin, logs } = receiver(
+        {
+            './lib/auth': {
+                hookDataPost: async () => {
+                    throw new Error('Authentication failed');
+                }
+            }
+        },
+        { rspamd: { forwardSkip: 12 } }
+    );
+    const user = { _id: 'alice-id', address: 'alice@example.net' };
+    const conn = connection();
+    const errors = [];
+    conn.logerror = (source, error) => errors.push(error);
+    plugin.db = database(user);
+    disableLimits(plugin);
+    await plugin.smtpRcptTo({ address: user.address }, { connection: conn });
+    conn.transaction.results.set('rspamd', { score: 12, action: 'add header' });
+    conn.transaction.notes.targets.forwards.set('target', { type: 'mail', value: 'target@example.net' });
+    plugin.maildrop = { push: () => assert.fail('Message exceeded the forwarding threshold') };
+
+    let deliveryOptions;
+    plugin.filterHandler = {
+        async storeMessage(recipient, options) {
+            deliveryOptions = options;
+            return { response: { response: 'stored' } };
+        }
+    };
+
+    assert.equal(await plugin.smtpData({}, { connection: conn }), 'Message processed');
+    assert.deepEqual(errors, ['Authentication failed']);
+    assert.equal(deliveryOptions.forwardSkip, 12);
+    assert.equal(deliveryOptions.meta.spamScore, 12);
+    assert.equal(logs.find(entry => entry._forward_skipped === 'yes')._forward_skip_reason, 'forwardSkip');
 });
 
 test('installed mailauth verifies signed mail through SPF, DKIM, ARC, DMARC and BIMI', async () => {
@@ -481,7 +578,7 @@ test('unverified BIMI headers are removed even when DKIM verification fails', as
     assert.equal(conn.transaction.header.get('BIMI-Location'), '');
 });
 
-test('resolved S/MIME settings encrypt and decrypt mail using WildDuck 1.55.1', async () => {
+test('resolved S/MIME settings encrypt and decrypt mail using the installed WildDuck', async () => {
     const forge = createRequire(require.resolve('@zone-eu/wildduck/package.json'))('node-forge');
     const MessageHandler = require('@zone-eu/wildduck/lib/message-handler');
     const { execFileSync } = require('node:child_process');
