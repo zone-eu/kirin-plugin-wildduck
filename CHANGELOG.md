@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/zone-eu/kirin-plugin-wildduck/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* migrate to mongodb client v7, bump deps, other correctness fixes ([#10](https://github.com/zone-eu/kirin-plugin-wildduck/issues/10)) ([f3fa99d](https://github.com/zone-eu/kirin-plugin-wildduck/commit/f3fa99d86370261d871a8f038d50059f261397e8))
+
 ## [0.2.0](https://github.com/zone-eu/kirin-plugin-wildduck/compare/v0.1.2...v0.2.0) (2026-10-26)
 
 
